@@ -345,6 +345,8 @@ This is similar to ccache's `CCACHE_BASEDIR` and helps when:
 * Working with multiple project checkouts simultaneously
 
 **Note:** Only absolute paths are supported. Relative paths will prevent server from starting.
+**Note:** If a basedir points at a Git repository, sccache will also add any linked worktree
+roots it can discover so worktree checkouts share cache keys without listing each path.
 
 You can also configure this in the sccache config file:
 

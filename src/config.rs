@@ -1024,6 +1024,85 @@ fn config_file(env_var: &str, leaf: &str) -> PathBuf {
     dirs.config_dir().join(leaf)
 }
 
+fn read_first_line(path: &Path) -> Option<String> {
+    let contents = fs::read_to_string(path).ok()?;
+    let line = contents.lines().next()?.trim();
+    if line.is_empty() {
+        None
+    } else {
+        Some(line.to_string())
+    }
+}
+
+fn resolve_git_dir(basedir: &Path) -> Option<PathBuf> {
+    let dot_git = basedir.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    if dot_git.is_file() {
+        let line = read_first_line(&dot_git)?;
+        let gitdir = line.strip_prefix("gitdir:")?.trim();
+        let gitdir_path = PathBuf::from(gitdir);
+        return Some(if gitdir_path.is_absolute() {
+            gitdir_path
+        } else {
+            basedir.join(gitdir_path)
+        });
+    }
+    None
+}
+
+fn resolve_git_common_dir(gitdir: &Path) -> PathBuf {
+    let commondir = gitdir.join("commondir");
+    if let Some(line) = read_first_line(&commondir) {
+        let commondir_path = PathBuf::from(line);
+        if commondir_path.is_absolute() {
+            return commondir_path;
+        }
+        return gitdir.join(commondir_path);
+    }
+    gitdir.to_path_buf()
+}
+
+fn read_git_worktree_roots(common_dir: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let worktrees_dir = common_dir.join("worktrees");
+    let entries = match fs::read_dir(&worktrees_dir) {
+        Ok(entries) => entries,
+        Err(_) => return roots,
+    };
+
+    for entry in entries.flatten() {
+        let worktree_file = entry.path().join("worktree");
+        let Some(line) = read_first_line(&worktree_file) else {
+            continue;
+        };
+        let path = PathBuf::from(line);
+        let resolved = if path.is_absolute() {
+            path
+        } else {
+            common_dir.join(path)
+        };
+        roots.push(resolved);
+    }
+    roots
+}
+
+fn git_worktree_basedirs(basedir: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let Some(gitdir) = resolve_git_dir(basedir) else {
+        return roots;
+    };
+    let common_dir = resolve_git_common_dir(&gitdir);
+    if common_dir.file_name().and_then(|name| name.to_str()) == Some(".git") {
+        if let Some(parent) = common_dir.parent() {
+            roots.push(parent.to_path_buf());
+        }
+    }
+    roots.extend(read_git_worktree_roots(&common_dir));
+    roots
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Config {
     pub cache: Option<CacheType>,
@@ -1077,14 +1156,10 @@ impl Config {
         // Validate that all basedirs are absolute paths
         // basedirs_raw is Vec<PathBuf>
         let mut basedirs = Vec::with_capacity(basedirs_raw.len());
-        for d in basedirs_raw {
-            let p = Utf8TypedPathBuf::from(d);
-            if !p.is_absolute() {
-                bail!("Basedir path must be absolute: {:?}", p);
-            }
+        let mut add_basedir = |path: Utf8TypedPathBuf| {
             // Normalize basedir:
             // remove double separators, cur_dirs, parent_dirs, trailing slashes
-            let p_norm = p.normalize();
+            let p_norm = path.normalize();
             let mut bytes = p_norm.to_string().into_bytes();
 
             // Always add a trailing `/` to basedirs to ensure we only match complete path
@@ -1106,6 +1181,25 @@ impl Config {
             // push only if not already present
             if !basedirs.contains(&normalized) {
                 basedirs.push(normalized);
+            }
+        };
+
+        for d in basedirs_raw {
+            let p = Utf8TypedPathBuf::from(d.clone());
+            if !p.is_absolute() {
+                bail!("Basedir path must be absolute: {:?}", p);
+            }
+            add_basedir(p);
+
+            for extra in git_worktree_basedirs(Path::new(&d)) {
+                let Some(extra_str) = extra.to_str() else {
+                    continue;
+                };
+                let p = Utf8TypedPathBuf::from(extra_str);
+                if !p.is_absolute() {
+                    continue;
+                }
+                add_basedir(p);
             }
         }
 
@@ -1639,6 +1733,43 @@ fn test_deserialize_basedirs_missing() {
 
     let config: FileConfig = toml::from_str(toml).unwrap();
     assert!(config.basedirs.is_empty());
+}
+
+#[test]
+#[cfg(not(target_os = "windows"))]
+fn test_basedirs_expand_git_worktrees() {
+    let tempdir = tempfile::Builder::new()
+        .prefix("sccache-worktrees")
+        .tempdir()
+        .unwrap();
+    let repo = tempdir.path().join("repo");
+    fs::create_dir_all(repo.join(".git/worktrees/wt1")).unwrap();
+
+    let worktree = repo.join(".worktree/uid/branch");
+    fs::create_dir_all(&worktree).unwrap();
+
+    fs::write(
+        repo.join(".git/worktrees/wt1/worktree"),
+        worktree.to_string_lossy().as_bytes(),
+    )
+    .unwrap();
+
+    let env_conf = EnvConfig {
+        cache: Default::default(),
+        basedirs: vec![repo.to_string_lossy().to_string()].into(),
+    };
+    let file_conf = FileConfig {
+        cache: Default::default(),
+        dist: Default::default(),
+        server_startup_timeout_ms: None,
+        basedirs: vec![],
+    };
+
+    let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
+    let repo_expected = format!("{}/", repo.display()).into_bytes();
+    let worktree_expected = format!("{}/", worktree.display()).into_bytes();
+    assert!(config.basedirs.contains(&repo_expected));
+    assert!(config.basedirs.contains(&worktree_expected));
 }
 
 #[test]

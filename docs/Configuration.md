@@ -19,6 +19,8 @@ server_startup_timeout_ms = 10000
 # is used.
 #
 # Path matching is case-insensitive on Windows and case-sensitive on other OSes.
+# If a basedir points at a Git repository, sccache will also add any linked worktree
+# roots it can discover so worktree checkouts share cache keys without listing each path.
 #
 # Example:
 #   basedir = ["/home/user/project"] results in the path prefix rewrite:
